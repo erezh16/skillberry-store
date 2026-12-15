@@ -1,14 +1,17 @@
 # Skill update channels: delivering new skill versions after installation
 
-**Status.** This document has four parts:
+**Status.** This document has five parts:
 
 - **Part I (§1–§9) — research.** The original survey of delivery venues and their update support. Its
   recommendations (§5–§7) are **superseded** by Part II, but its findings stand.
 - **Part II (§10) — interim design.** The converged decisions, valid under the stated assumptions.
 - **Part III (§11) — detailed design** of the interim design.
-- **Part IV (§12) — implementation plan**, in stages.
+- **Part IV (§12) — implementation plan**, in stages. Implemented and merged (#332).
+- **Part V (§13) — follow-up:** a default server name, no update policy for pinned servers, and a
+  start version for `notify` followers. Design and staged plan, written against `main` at
+  `ac7f04d`. It amends R1–R3 (§13.3).
 
-The design and plan are written against `main` at `da481ee`. The files Part I cites are identical on
+Parts I–IV are written against `main` at `da481ee`. The files Part I cites are identical on
 `main` and on `sbs_opt`, where the research was done.
 
 ---
@@ -625,6 +628,10 @@ changes.
 | **vMCP** (V6) | Same rule as vNFS | Same as vNFS, plus a tool and prompt swap inside the running server, list-changed notifications, and a fix for the restart bug (§3.4) |
 
 ### 10.3 Rules
+
+> **Amended by Part V (§13).** R1 gains a start version for `notify` followers (§13.3.3), and R2–R3
+> no longer apply to pinned servers: a pinned server takes no `notify` policy (§13.3.2). Until §13's
+> stage 1 is done, the rules below describe the code.
 
 - **R0. The skill reference is a name or a UUID, like every other resource.** Everywhere else in
   SBS an object is addressed by `uuid_or_name` and resolved by `ObjectHandler.resolve_to_uuid`: a
@@ -1729,3 +1736,545 @@ stage 4 implements `notify`. Since stage 1 has no refresh, that only matters aft
 | Missed events (synchronous callers, restore) | The periodic sweep (§11.4) |
 | Old clients turning a follower into a pinned server on read-modify-write | The served-UUID rule on update (§11.1), covered by an e2e round-trip test |
 | A sweep costing too much on stores with many servers | The interval is configurable, and `0` disables the sweep; the reconcile counter shows the cost |
+
+---
+
+# Part V — Follow-up: default name, pinned policy, start version
+
+## 13. Follow-up design and implementation plan
+
+Parts II–IV are implemented and merged in `main` (#332, `ac7f04d`). This part changes how a vNFS
+or vMCP server is *created and bound*, in the REST API, the SDK, the `sbs` CLI, the Control MCP and
+the GUI. It does not change refresh, swap or notification behaviour (§11.4–§11.7).
+
+### 13.0 Starting in a fresh session
+
+The implementation runs in a session with no memory of the discussion that produced this part. This
+part, together with §10–§12 for background, is the complete brief.
+
+- **Read first:** §13 in full, then §10.3 (rules), §10.5 (decision log), §11.1 (data model), §11.5
+  (reconcile and restart rules) and §11.9 (GUI). §13.5 lists what is settled; do not reopen those
+  decisions without asking the user.
+- **Check out the branch:**
+
+  ```bash
+  git fetch fork && git switch update-chan-fix && git pull
+  ```
+
+  It tracks `fork/update-chan-fix` (`git@github.com:erezh16/skillberry-store.git`) and is based on
+  `main` at `ac7f04d`. Stage 0 (this document) is its first commit.
+- **The working tree has many untracked files** that are not part of this work (`blog/`, `data/`,
+  `skill-sets/`, `plugin_config.json`, `.agents/`, and others). Stage files by explicit path; never
+  `git add -A` or `git add .`.
+- **`git push` runs a hook** that executes `make ci_pull_request` before pushing, so a push takes a
+  while. Let it finish. If it fails, fix the cause; do not skip the hook.
+- **Before starting a stage**, check that the code it touches still matches the references in this
+  part. If a line reference is stale, find the code by symbol name. If the code itself changed in a
+  way that affects the design, stop and ask.
+- **When a stage is done,** update its heading in §13.7 to `— done ("<commit subject>")` in the same
+  commit, and add short *implementation notes* under it for anything decided while implementing, as
+  §12.2 does.
+
+### 13.1 Scope
+
+Four changes were proposed and reviewed. Three are implemented; one is explicitly not:
+
+| # | Change | Outcome |
+|---|---|---|
+| 1 | `name` is optional on create; if omitted, the server takes the name of the skill it serves | **Implement** (§13.3.1) |
+| 2 | `update_policy=notify` is rejected for a pinned (UUID) reference | **Implement** (§13.3.2) |
+| 3 | A `notify` follower can start on a version that is not the latest: install version X, and be told about newer versions | **Implement**, as a new request field `start_uuid` (§13.3.3) |
+| 4 | Reorder the arguments so that `skill_uuid_or_name` comes first and `name` later | **Not implemented** (§13.3.4) |
+
+### 13.2 Assumption change: content under a UUID is immutable
+
+This part assumes **A2 is resolved**: once an artifact (skill, tool or snippet/prompt) has a UUID,
+its *core* properties can no longer change, only its *metadata*.
+
+- For a skill, *core* is its `SKILL.md` content (including the description) and the UUIDs of the
+  tools and snippets it links. *Metadata* is `state`, tags, `extra` and similar. The served-content
+  digests (§11.3) already ignore metadata (`tags`, `state`, `extra`), so they need no change.
+- The removal of in-place updates is a **separate PR, not part of this plan**. This plan does not
+  depend on it landing first. Until it lands, an in-place edit of a pinned version still reaches
+  the server, and it is applied at once (pinned servers are `auto`, §13.3.2). Limitations L1 and L2
+  (§11.11) and the tool and snippet event subscriptions (§10.4) are that PR's concern.
+- Consequence: **a pinned server never changes**, so an update policy on a pinned server is
+  meaningless. This is what makes change 2 a rejection rather than a no-op.
+
+### 13.3 Design
+
+#### 13.3.1 Default server name
+
+**Today** `name` is already optional at every layer: `ManifestSchema.name` is `None|str`
+([manifest_schema.py:27](../src/skillberry_store/schemas/manifest_schema.py#L27)), so it is an
+optional query parameter in REST, an optional keyword argument in the SDK
+(`create_vmcp_server(name=None, ...)`), and an optional `--name` flag in the CLI. When it is
+omitted, the services create a **nameless** server: the runtime is registered with `name=""`, no
+name-cache entry is written (`if data.get("name")` in `VmcpService.create`,
+[vmcp_service.py:270-302](../src/skillberry_store/services/vmcp_service.py#L270-L302), and the same
+in `VnfsService.create`), and the server can be addressed only by its UUID.
+
+**New rule.** On **create**, when the request has no name (absent, `None`, or blank after
+stripping) and the skill reference resolves to a skill version, the server's name is **the `name`
+of that skill version**:
+
+- a name reference (`pdf`): the HEAD's `name`, which is the reference itself;
+- a UUID reference: the `name` field of that skill version's record;
+- the deprecated alias `skill_uuid`: the same, after `merge_skill_reference`;
+- with `start_uuid` (§13.3.3): the followed name, which is also the start version's name.
+
+The name is derived from the resolved served version (`served_uuid` in `create`), by reading
+`skills_handler.read_dict(served_uuid)["name"]`. Add a helper `default_server_name(served_uuid,
+skills_handler) -> Optional[str]` to `modules/skill_binding.py`, so both services share it.
+
+**Collision.** Server names are versioned like every other object's: creating a server under a name
+that already has a HEAD makes the new server the HEAD (`get_cache_parent_for_head`), and the older
+one can then be reached only by UUID. That is acceptable when the caller chose the name, but a
+caller who did not type a name would be surprised. So:
+
+- a **derived** name that already has a HEAD in the same venue's handler
+  (`self.handler.name_cache.get_head(name)` is set) is rejected with **409**
+  (`ObjectAlreadyExistsError`, already mapped to 409 by both create routes). The message names the
+  taken name and says to pass `name`, for example: `A vMCP server named 'pdf' already exists; pass
+  name to choose another`;
+- an **explicit** name keeps today's behaviour (D20);
+- vNFS and vMCP have separate handlers, so a vNFS `pdf` and a vMCP `pdf` coexist.
+
+**Unchanged:**
+
+- **update** never derives a name. An update that omits the name keeps the stored one (already the
+  case, [vmcp_service.py:632](../src/skillberry_store/services/vmcp_service.py#L632)), including an
+  update that changes the skill reference (D19);
+- a create with **neither a name nor a skill reference** still makes a nameless server (D21);
+- the runtime key is still `make_name_with_uuid(name, uuid)`, so names never clash at runtime.
+
+**Where the check goes.** In `create` of both services, after `served_uuid` is resolved and before
+`parent` is computed: derive the name, check for a collision, and only then build the runtime. A
+409 must leave nothing behind (no runtime started, no record written).
+
+**Schema text.** Override `name` in `VmcpSchema` and `VnfsSchema` (same type and default), so the
+OpenAPI description, and therefore the SDK docstring, the CLI help and the Control MCP tool schema,
+say: "Server name. On create, defaults to the name of the skill it serves (409 if a server of that
+name exists). On update, omitted keeps the current name." Update the create route docstrings in
+[vmcp_api.py](../src/skillberry_store/fast_api/vmcp_api.py) and
+[vnfs_api.py](../src/skillberry_store/fast_api/vnfs_api.py) (they are the Control MCP tool
+descriptions) to mention the default and the 409. The response's `message` and `name` already come
+from the stored record, so they show the derived name.
+
+#### 13.3.2 Pinned servers take no update policy
+
+**Rule (replaces R2–R3 for pinned servers).** `update_policy` applies to **followers** only. A
+pinned server (a UUID reference) serves a version that never changes (§13.2), so its effective
+policy is always `auto`.
+
+On **create** and **update**, after `merge_skill_reference` has computed the effective reference:
+
+| Effective reference | Request `update_policy` | Result |
+|---|---|---|
+| UUID (pinned) | `notify` | **400**, `SkillBindingError`: "update_policy=notify applies to a server that follows a skill by name; a UUID pins a version that never changes" |
+| UUID (pinned) | `auto` | accepted. The GUI always sends a policy, `auto` by default, so this must not fail |
+| UUID (pinned) | omitted | stored as `auto`. On an update that re-binds a `notify` follower to a UUID, the stored `notify` is **reset to `auto`** rather than rejected: the caller did not ask for `notify` on a pinned server, they changed the reference |
+| name (follower) | any / omitted | unchanged: request value, else stored value on update, else `auto` |
+| none (no skill) | any / omitted | unchanged: stored as today (D22) |
+
+**Existing records.** A pinned record with `notify` can exist on disk (created since #332, or
+restored from a backup). It is **normalized on load to `auto`**, with one WARNING per record naming
+the server. Put the rule in `migrate_legacy_record`
+([modules/skill_binding.py](../src/skillberry_store/modules/skill_binding.py)), which every load
+path already calls and whose callers already persist the record when it returns `True`:
+
+- `VnfsService` ([vnfs_service.py](../src/skillberry_store/services/vnfs_service.py): `update`,
+  `start`, `reconcile`) and `VmcpService` (the same three);
+- `VirtualNfsServerManager` (`add_server`'s binding and `load_servers`) and
+  `VirtualMcpServerManager.load_servers`;
+- `_bootstrap_dependency_managers` in `object_handler.py` (in memory only; harmless).
+
+Check each caller persists on `True`; the ones that only migrate in memory (the vNFS manager's
+`add_server` binding, the bootstrap) are fine, because the next start, update or reconcile persists
+it. A `pending_*` left on such a record is applied by the next reconcile, as under `auto`. Update
+the function's docstring: it now also normalizes, not only migrates.
+
+**New exception.** Add `SkillBindingError(ValueError)` to
+[services/exceptions.py](../src/skillberry_store/services/exceptions.py), and make the existing
+`SkillReferenceConflictError` a subclass of it. Both create routes and both update routes catch
+`SkillBindingError` → **400**, **before** their generic `ValueError` handler (the create routes map
+`ValueError` to 500 today). The existing `except SkillReferenceConflictError` clauses become
+`except SkillBindingError`.
+
+**Rules text.** In stage 1, rewrite R2 and R3 in §10.3: R2 says the policy applies to followers;
+R3 says a pinned server is always `auto` and why (§13.2). Remove the "Amended by Part V" note's
+"Until §13's stage 1 is done" sentence.
+
+#### 13.3.3 A start version for `notify` followers: `start_uuid`
+
+**Use case.** A user installs a specific version of a skill, which may not be the latest (the
+latest may not work well for them), and wants to be told about versions that arrive later, moving
+only after trying one. Today:
+
+- a name reference with `notify` starts on the HEAD *at creation time*, so the user cannot start on
+  an older version;
+- a UUID reference starts on any version, but is pinned and never learns of new ones.
+
+R1 says "follow, but starting from an older UUID cannot be expressed. It was never meaningful: the
+first refresh would move the server to HEAD anyway." That is true under `auto`, but **not under
+`notify`**, where the newer version waits as pending. This part makes it expressible.
+
+**New request field** on `VnfsSchema` and `VmcpSchema`:
+
+| Field | Type | Default | Meaning |
+|---|---|---|---|
+| `start_uuid` (**new**, request only) | `Optional[str]` | `None` | For a follower under `notify`: the version of the followed skill to serve now, instead of the latest. Newer versions wait as pending. Accepted on create and on update |
+
+**Validation** (in the service, raising `SkillBindingError` → 400 unless stated otherwise), against
+the *effective* reference and policy (after `merge_skill_reference` and the §13.3.2 policy rule):
+
+1. `start_uuid` absent, `None` or blank: nothing changes.
+2. The effective reference must be a **name**. Otherwise 400: "start_uuid applies to a server that
+   follows a skill by name; to serve that version only, pass it as skill_uuid_or_name".
+3. The effective policy must be **`notify`**. Otherwise 400: "start_uuid needs update_policy=notify;
+   under auto the server moves to the latest version at once".
+4. `start_uuid` must parse as a UUID (`normalize_uuid`). Otherwise 400.
+5. The version must exist (`skills_handler.object_exists`). Otherwise **404**, as for an unknown
+   reference (`KeyError`).
+6. Its record's `name` must equal the followed name. Otherwise 400: "skill version <uuid> is
+   '<other>', not a version of '<name>'".
+
+Put the checks in one helper in `modules/skill_binding.py`, for example
+`resolve_start(record, start_uuid, skills_handler) -> Optional[str]`, returning the normalized
+UUID, and put the §13.3.2 policy check next to it (`check_policy(record, requested_policy)`), so
+both services call the same two functions.
+
+**Behaviour.** `start_uuid` sets what the server *serves now*; the reference still decides what it
+*follows*:
+
+- **create:** build from `start_uuid` instead of the HEAD. Then record the state with the restart
+  helper (`_record_restart`, i.e. `record_restart_state`), which sets `served_*` to the start
+  version and, when the HEAD differs, `pending_uuid`/`pending_digest` to the HEAD, so "Update
+  available" shows at once. `create` uses `record_served_state` today; switching it to
+  `_record_restart` in both branches is equivalent when nothing is pending, and simpler than two
+  paths.
+- **update:** in both branches of `update` (reference changed, or a restart), `start_uuid` replaces
+  the version the branch would build from. This also gives a `notify` follower an explicit
+  roll-back: "serve version X now; anything newer stays pending".
+- **After that,** nothing is special: reconcile, apply-update, restart and R4 work unchanged
+  (§11.5). Under `notify`, a restart keeps serving the start version, a new HEAD replaces the
+  pending change, and apply-update moves to the HEAD. If the start version is deleted, R4 moves the
+  server to the HEAD at once.
+- **Dependents (R8):** a follower registers none, so the start version can be deleted while it is
+  served; R4 handles that. Not protecting it is deliberate (D18).
+- **`start_uuid` equal to the HEAD:** allowed; nothing is pending.
+- **Not stored.** `start_uuid` is never written to the record or returned by GET: `served_uuid`
+  already records it. The services `pop` it from `data` before `write_dict` (schema `to_dict`
+  includes it as `None`). It is not a stored-state field (§11.1) and is not added to
+  `VNFS_FIELD_TAGS` / `VMCP_FIELD_TAGS`; if `test_field_selection.py` checks that every schema field
+  is tagged, list it there as request-only.
+- **R1 text.** In stage 3, replace R1's "cannot be expressed" bullet: a follower under `notify` can
+  start on an older version of its name with `start_uuid`; under `auto` that stays meaningless and
+  is rejected.
+
+**The vMCP path** builds its runtime from `_skill_members(served_uuid)`; with `start_uuid` it passes
+the start version there. **The plugin API** (`StoreAPI.create_vmcp`, `StoreAPI.start_vmcp`) takes a
+dict and delegates to `VmcpService`, so it gets all three changes with no code of its own.
+
+#### 13.3.4 Argument order: not changed
+
+The proposal to put `skill_uuid_or_name` first came from Python's rule that parameters with
+defaults follow those without. That rule does not bind here:
+
+- **SDK:** `create_vmcp_server` / `create_vnfs_server` are generated from optional query parameters,
+  so *every* parameter has a default (`= None`) and the order carries no meaning for keyword
+  callers. The generator orders them by schema field order, inherited `ManifestSchema` fields
+  first. Reordering would mean redefining the inherited fields in each subclass, and it would break
+  any positional caller, for no gain. If `skill_uuid_or_name` were ever made required, the
+  generator would move it before the optional ones by itself.
+- **REST:** query parameters have no order. **CLI:** restish flags have no order.
+  **`StoreAPI` / services:** take a dict.
+
+So nothing is reordered (D23). A positional `sbs create-vmcp-server <skill>` would be a CLI-only
+change in what restish can express from OpenAPI; it is out of scope.
+
+#### 13.3.5 Surfaces affected
+
+| Surface | Change | Stage |
+|---|---|---|
+| Schemas (`vmcp_schema.py`, `vnfs_schema.py`) | `name` override with the new description; new `start_uuid` field | 2, 3 |
+| `modules/skill_binding.py` | `check_policy`, the normalization in `migrate_legacy_record`, `default_server_name`, `resolve_start` | 1, 2, 3 |
+| `services/exceptions.py` | `SkillBindingError`; `SkillReferenceConflictError` subclasses it | 1 |
+| `services/vmcp_service.py`, `services/vnfs_service.py` | create and update call the helpers; create derives the name and checks the collision; create and update honour `start_uuid` and pop it | 1, 2, 3 |
+| `fast_api/vmcp_api.py`, `fast_api/vnfs_api.py` | 400 for `SkillBindingError` on create and update; docstrings (Control MCP descriptions) | 1, 2, 3 |
+| REST / OpenAPI | `name` optional with a default; `start_uuid` query parameter; new 400 and 409 cases | 1–3 |
+| `sbs` CLI | none in code: the native CLI builds its commands from the store's `/openapi.json` at runtime. `--start-uuid` appears automatically; a cached spec is dropped with `sbs cli cache clear`. Update [docs/cli.md](cli.md) | 5 |
+| Control MCP | none in code: `x-mcp-tool` routes take their tool schema and description from OpenAPI and the route docstrings | 2, 3 |
+| Python SDK (`client/python/skillberry_store_sdk`) | regenerate (`make generate-sdk`) for `start_uuid` and the new descriptions | 5 |
+| `StoreAPI` and plugins | none: they pass dicts to the services. The simulate plugin always passes a name and a UUID with no policy, so it is unaffected | — |
+| Backup / restore (`admin_service.py`) | none in code: restored records bypass the services, and the load-time normalization (§13.3.2) covers pinned `notify` records | 1 (test) |
+| GUI | §13.3.6 | 4 |
+| Docs | README "Following a skill" and the create examples; [docs/cli.md](cli.md) (its UUID + `--update-policy notify` examples at the vMCP and vNFS sections become invalid); CHANGELOG | 1–5 |
+
+#### 13.3.6 GUI
+
+The create dialogs (`VMCPServersPage.tsx`, `VNFSServersPage.tsx`), the edit forms on both detail
+pages, `SkillBindingPicker.tsx`, `services/api.ts` and `utils/exportImportHelpers.ts` change:
+
+1. **Name is optional.** Remove `isRequired` from the Name field in both create dialogs, and the
+   `!newServer.name` check in `handleCreateServer` (description stays required). Helper text:
+   "Defaults to the skill's name". **Stop pre-filling the name** when a skill is picked (keep
+   pre-filling the description): a pre-filled name is an *explicit* name, which would silently
+   shadow an existing server of that name instead of getting the 409 (§13.3.1). The placeholder
+   shows the name that will be used (the picked skill's name). A 409 is shown in the dialog's
+   existing error alert, so the user can type a name and retry.
+2. **`services/api.ts`**, `vmcpApi.create` and `vnfsApi.create`: append `name` only when it is not
+   blank (today it always appends it, sending `name=` for an empty field). In `create` and `update`
+   of both, append the deprecated `skill_uuid` **only when `skill_uuid_or_name` is empty**, and
+   append `start_uuid` when set. The `skill_uuid` rule fixes a pre-existing bug (§13.4, G1).
+3. **`SkillBindingPicker`:**
+   - in **pin** mode, hide the update-policy radios and show the text "A pinned version never
+     changes". Switching to pin mode calls `onPolicyChange('auto')`, so the forms never send
+     `notify` with a UUID;
+   - in **follow** mode with policy **`notify`**, show an optional **"Start from version"** select:
+     "Latest (default)" plus the versions of the chosen name, newest first, from the listing the
+     picker already fetches (`fields=uuid,name,description,parent,created_at`), with the HEAD marked
+     "latest". It reports the choice through new props, `startUuid` and `onStartChange`;
+   - clear the start version when the mode, the chosen skill or the policy (to `auto`) changes.
+4. **Forms.** Both create dialogs and both detail-page edit forms hold `start_uuid` in their state,
+   pass it to the picker, and send it. After a successful save, the edit form clears it (it is
+   not stored, so it must not be re-sent on the next edit).
+5. **Types** (`types/index.ts`): `start_uuid?: string` on the create and update payload types, not on
+   `VMCPServer` / `VNFSServer` records (GET never returns it).
+6. **Import** (`importVMCPServers`, `importVNFSServers` in `exportImportHelpers.ts`): drop
+   `update_policy` when `skill_uuid_or_name` is a UUID, so an export taken before this change still
+   imports. The `api.ts` rule in item 2 makes followers importable.
+7. **No change:** `ServedVersionPanel` (it already shows "Pinned" / "Follows", the policy and the
+   pending alert), the list-page labels.
+
+### 13.4 Gaps found in review, and their resolution
+
+| # | Gap | Resolution |
+|---|---|---|
+| G1 | **Pre-existing:** a GUI import of an exported *follower* fails with 400. The export carries both `skill_uuid` (the served UUID) and `skill_uuid_or_name` (the name); on create `skill_uuid` is always the alias, so `merge_skill_reference` sees a conflict | `api.ts` sends `skill_uuid` only when `skill_uuid_or_name` is empty (§13.3.6 item 2). Vitest and Playwright cover it (stage 4) |
+| G2 | The GUI pre-fills the name from the picked skill, so a GUI user creating a second server for one skill would shadow the first instead of getting the 409 | Stop pre-filling the name (§13.3.6 item 1) |
+| G3 | The GUI always sends `update_policy` (`auto` by default), so rejecting *any* policy with a UUID would break pinned creation from the GUI | Reject only `notify`; accept `auto` (§13.3.2) |
+| G4 | Re-binding a `notify` follower to a UUID on update, without sending a policy, would inherit `notify` and fail | The stored `notify` is reset to `auto` on such a re-bind; only an explicit `notify` is a 400 (§13.3.2) |
+| G5 | Pinned `notify` records already on disk, or in backups | Normalized to `auto` on load, with a warning (§13.3.2) |
+| G6 | New `ValueError`s would surface as 500 on create, whose routes map `ValueError` to 500 | `SkillBindingError` is caught as 400 before the generic handler (§13.3.2) |
+| G7 | Existing tests assume pinned + `notify` works (R3): `test_an_in_place_edit_of_a_pinned_version_under_notify_is_pending` and `test_restart_after_an_in_place_edit_under_notify_warns` in `tests/services/test_vnfs_service.py` create `{"skill_uuid_or_name": v1, "update_policy": "notify"}` | Stage 1 rewrites the first as "a pinned server applies an in-place edit at once" and the second (L2) with a **follower** under `notify`, whose served version is the HEAD edited in place; L2 still applies to followers until in-place updates are removed. Search all test trees (`tests/`, `ui/src`, `ui/e2e`, `plugins/*/tests`) for other pinned + `notify` combinations |
+| G8 | `start_uuid` in `to_dict()` would be written into the record as `None` and returned by GET | The services pop it before `write_dict` (§13.3.3) |
+| G9 | The edit form could re-send a stale `start_uuid` on a later edit | The form clears it after save (§13.3.6 item 4) |
+| G10 | Two concurrent creates without a name for the same skill can both pass the collision check | Accepted: the result is today's explicit-name behaviour (the second is HEAD). Not worth a name lock |
+| G11 | An exported `notify` follower's served version is lost on import (it starts at the HEAD) | Accepted and documented in the README. Passing `start_uuid = served_uuid` on import would fail with 404 on a store that lacks that version |
+| G12 | The CLI caches the OpenAPI spec, so `--start-uuid` may not appear at once | Documented in docs/cli.md: `sbs cli cache clear` |
+
+### 13.5 Decision log (continues §10.5)
+
+| # | Decision | Rejected alternative, and why |
+|---|---|---|
+| D15 | The default name is the served skill version's `name`, on create only | Requiring a name: redundant in the common "expose skill X" case. Leaving it nameless: the server is then reachable by UUID only |
+| D16 | A derived name that is taken is a 409 | Auto-suffixing (`pdf-2`): unpredictable for scripts. Shadowing silently: the user never chose the name |
+| D17 | `notify` with a UUID reference is a 400; `auto` is accepted; stored records are normalized to `auto` | Keeping R3 (`notify` holds in-place edits of a pinned version): content under a UUID is immutable (§13.2). Rejecting `auto` too: the GUI always sends a policy |
+| D18 | A start version is a request field, `start_uuid`, for followers under `notify` only, on create and update, not stored | "UUID + notify means follow the UUID's name": the policy would change what the reference means, against R1 and R8. Storing it: `served_uuid` already records it. Protecting the start version as a dependent: it would block deleting a version of a followed line, which D7 rejected |
+| D19 | Re-binding on update never renames the server | Re-deriving the name: a rename changes how every client addresses the server |
+| D20 | An explicit name that is taken keeps today's behaviour (the new server becomes HEAD) | A 409 for explicit names too: it changes the versioning semantics all objects share; out of scope |
+| D21 | No name and no skill still creates a nameless server | Rejecting it: no use case was raised, and it changes behaviour for no gain |
+| D22 | A policy on a server with no skill is stored as today | Rejecting it: the server may gain a skill on a later update, where the policy is meaningful |
+| D23 | No argument reordering in the SDK, REST or CLI | §13.3.4 |
+
+### 13.6 Working rules (apply to every stage)
+
+- **Branch:** `update-chan-fix`, tracking `fork/update-chan-fix`, based on `main` at `ac7f04d`. Each
+  stage ends with one or more commits, each pushed (`git push`) immediately after it is made.
+- **Environment:** `source .venv/bin/activate` before every `make` or `python` command. Tests run on
+  Python 3.11, as CI does (ShenanigaNFS needs `xdrlib`, which 3.13 removed).
+- **Definition of done for a stage:**
+  1. The stage's code and its unit and e2e tests are written.
+  2. `make test` passes: the whole suite, old and new tests, including the Python e2e tests and,
+     since #331, the UI type check, vitest and the Playwright GUI suite. It takes well over ten
+     minutes; run it in the background.
+  3. For stage 4, while iterating: `make ui-typecheck`, `make ui-test`, and `npm run test:e2e` in
+     `src/skillberry_store/ui`.
+  4. `make lint` passes. `black` covers `modules`, `tools`, `fast_api` and `utils`. `services/` is
+     not linted; do not reformat it as a drive-by.
+  5. Commit and push.
+- **Locations** follow §12.1's table. Test files this part extends:
+  - `tests/modules/test_skill_binding.py` (the helpers);
+  - `tests/services/test_vmcp_service.py` and `tests/services/test_vnfs_service.py` (both have a
+    `live_env` fixture with real handlers; the vNFS file has a `_version(handlers, name,
+    description)` helper);
+  - `tests/services/test_skill_binding_schema.py` (schema fields);
+  - `tests/fast_api/` for route status codes (see `test_apply_update_api.py` for the pattern);
+  - `tests/e2e/test_skill_follow.py` (helpers `_unique`, `_create_skill`, `_create_server`,
+    `_get_server`, `_eventually`, `_serves`; auto-assigned ports from 12000 (vNFS) and 12500 (vMCP),
+    away from the fixed ports other e2e modules use);
+  - `tests/e2e/integration/test_vnfs_follow_integration.py` (SDK-level);
+  - `ui/src/components/SkillBindingPicker.test.tsx`, the page tests next to the pages, and
+    `ui/e2e/skill-follow.spec.ts`.
+- **Changelog:** each stage that changes behaviour adds its entry under `## Unreleased` in
+  `CHANGELOG.md`, in the existing `### Added`, `### Breaking`, `### Changed` and `### Fixed`
+  subsections (`tests/test_changelog.py` guards the structure). Stage 1 is **Breaking**: a request
+  that combined a UUID with `notify` now fails, and stored records are changed.
+
+### 13.7 Stages
+
+#### Stage 0: plan (this part) — done ("Update channel: plan the default server name, pinned policy and start version")
+
+Commit this part on a new branch `update-chan-fix` from `main` (`ac7f04d`), and push it to `fork`.
+
+#### Stage 1: pinned servers take no `notify` policy
+
+*Implements §13.3.2 and gaps G3–G7.*
+
+- **Exceptions:** `SkillBindingError`; `SkillReferenceConflictError` subclasses it.
+- **Helpers** (`modules/skill_binding.py`): `check_policy` (the table in §13.3.2, including the
+  re-bind reset), and the normalization in `migrate_legacy_record` with its warning.
+- **Services:** `create` and `update` of both services call `check_policy` after
+  `merge_skill_reference`, replacing the current policy expression.
+- **Routes:** `except SkillBindingError` → 400 on create and update of both venues, before the
+  `ValueError` handler. Update the docstrings' `Raises` sections.
+- **Docs:** rewrite R2 and R3 in §10.3 and trim the "Amended by Part V" note (§13.3.2). In
+  [docs/cli.md](cli.md), replace the UUID + `--update-policy notify` examples (vMCP and vNFS
+  sections) with a name + `notify` example; fix the README "Following a skill" table and text to say
+  the policy applies to followers. CHANGELOG **Breaking** entry.
+- **Unit tests:**
+  - `test_skill_binding.py`: `check_policy` for every row of the §13.3.2 table, including the
+    re-bind reset and an explicit `auto` with a UUID; `migrate_legacy_record` turns a pinned
+    `notify` record into `auto`, returns `True`, and logs a warning; a following `notify` record
+    and a record with no skill are untouched.
+  - Both service test files: create with a UUID and `notify` raises `SkillBindingError` and leaves
+    no record and no runtime; update setting `notify` on a pinned server raises; update re-binding a
+    `notify` follower to a UUID stores `auto`; `start` and `reconcile` of a stored pinned `notify`
+    record persist it as `auto`.
+  - Rewrite the two tests named in G7.
+  - `tests/fast_api/`: both venues' create and update return 400 for UUID + `notify`, and 400 (not
+    500) still for a reference conflict.
+- **e2e** (`test_skill_follow.py`): `POST` with a UUID and `update_policy=notify` → 400 for vNFS and
+  vMCP; with a UUID and `update_policy=auto` → 200; `PUT` re-binding a `notify` follower to a UUID
+  → 200 and `update_policy` is `auto`.
+- **Commit:** "Reject the notify update policy for pinned vNFS and vMCP servers".
+
+#### Stage 2: default server name
+
+*Implements §13.3.1.*
+
+- **Helper:** `default_server_name(served_uuid, skills_handler)`.
+- **Services:** `create` of both services derives the name when it is blank, checks the collision
+  (409 via `ObjectAlreadyExistsError`) before starting the runtime, then continues as today.
+- **Schemas:** the `name` override and description in `VmcpSchema` and `VnfsSchema`.
+- **Routes:** create docstrings (the default, the 409).
+- **Docs:** README create examples (`curl -X POST ".../vmcp_servers/?skill_uuid_or_name=pdf"`),
+  docs/cli.md examples without `--name`. CHANGELOG **Added**.
+- **Unit tests** (both service test files):
+  - no name + a name reference → the server is named after the skill, is in the name cache, and
+    `get(<skill name>)` finds it;
+  - no name + a UUID reference → the server takes that version's `name`;
+  - no name + the deprecated `skill_uuid` → the same;
+  - blank name (`""`, `"  "`) → treated as absent;
+  - no name, taken name → `ObjectAlreadyExistsError`; no runtime started, no record written, the
+    existing server is still HEAD of the name;
+  - an explicit taken name → still creates the server as HEAD (D20, unchanged);
+  - a vNFS and a vMCP may share a derived name;
+  - no name and no skill → nameless, as today (D21);
+  - update that changes the reference keeps the name (D19).
+  - `test_skill_binding_schema.py`: `name` is still optional and its description mentions the
+    default.
+- **e2e** (`test_skill_follow.py`): for vNFS and vMCP, `POST` with only `skill_uuid_or_name` → 200,
+  the response `name` is the skill's name, `GET /<venue>_servers/<skill name>` finds it, and a
+  WebDAV read of `SKILL.md` works for the vNFS; a second such `POST` → 409; with an explicit
+  `name` → 200.
+- **Commit:** "Default a vNFS or vMCP server's name to the skill it serves".
+
+#### Stage 3: `start_uuid` for `notify` followers
+
+*Implements §13.3.3 and G8.*
+
+- **Schemas:** `start_uuid` on `VmcpSchema` and `VnfsSchema`.
+- **Helper:** `resolve_start` (the six checks).
+- **Services:** create and update of both services build from the start version when given,
+  record the state through `_record_restart`, and pop `start_uuid` before `write_dict`. On create,
+  the default name (stage 2) comes from the followed name.
+- **Routes:** docstrings; 400/404 cases are already mapped by stage 1.
+- **Docs:** replace R1's "cannot be expressed" bullet (§13.3.3) and add D18 to §10.5 by reference to
+  §13.5. README "Following a skill": a `start_uuid` example. CHANGELOG **Added**.
+- **Unit tests:**
+  - `test_skill_binding.py`: `resolve_start` for each check (pinned reference, `auto`, not a UUID,
+    unknown version (`KeyError`), another name's version, blank).
+  - Both service test files, with two versions v1 and v2 (HEAD) of `pdf`:
+    - create `{skill_uuid_or_name: "pdf", update_policy: "notify", start_uuid: v1}` →
+      `served_uuid == v1`, `pending_uuid == v2`, the runtime serves v1 (vNFS: v1's `SKILL.md`;
+      vMCP: v1's tools);
+    - `apply_update` → serves v2, pending cleared;
+    - a new v3 while serving v1 → pending is v3, still serving v1;
+    - restart (`start` after `remove_server`) → still serves v1;
+    - delete v1 → R4 moves the server to the HEAD at once;
+    - `start_uuid == HEAD` → nothing pending;
+    - update of an existing `notify` follower with `start_uuid: v1` → serves v1, pending v2;
+    - the record never contains `start_uuid`, and GET does not return it;
+    - no dependent is registered (follower).
+  - `test_skill_binding_schema.py`: `start_uuid` is accepted and survives `from_dict`.
+- **e2e** (`test_skill_follow.py`): create a vNFS `notify` follower with `start_uuid=v1` while v2
+  exists: `SKILL.md` over WebDAV is v1's, `pending_uuid` is v2; `apply-update` serves v2. The same
+  for vMCP with an MCP SSE client listing the tools (pattern in
+  `test_a_vmcp_follower_swaps_tools_in_place_for_a_live_session`). Each validation error returns its
+  400/404 through the API.
+- **Commit:** "Let a notify follower start on an older version with start_uuid".
+
+#### Stage 4: GUI
+
+*Implements §13.3.6, G1, G2 and G9.*
+
+- The changes in §13.3.6 items 1–6.
+- **Unit tests (vitest):**
+  - `SkillBindingPicker.test.tsx`: pin mode hides the policy and calls `onPolicyChange('auto')`;
+    the start select appears only in follow mode under `notify`; it lists only the chosen name's
+    versions, newest first, with the latest marked; choosing one calls `onStartChange`; changing
+    the mode, the skill or the policy clears it.
+  - Create-dialog tests for both pages (add a test file next to each page if none exists): picking a
+    skill no longer fills the name; creating with an empty name sends no `name` parameter
+    (assert on the fetched URL); a 409 response is shown in the dialog; `start_uuid` is sent when
+    chosen.
+  - `api.ts` behaviour through those tests: `skill_uuid` is not sent when `skill_uuid_or_name` is
+    set.
+  - Import: `importVMCPServers` / `importVNFSServers` drop `update_policy` for a UUID reference,
+    and a follower export imports (no `skill_uuid` alias sent).
+  - Detail-page edit form (extend `VMCPServerDetailPage*.test.tsx`; the vNFS detail page has no test file yet, so add `VNFSServerDetailPage.test.tsx`): it
+    sends `start_uuid` once and not on the next save.
+- **e2e** (`ui/e2e/skill-follow.spec.ts`): create a vNFS from the dialog without a name → the list
+  shows it under the skill's name; create a second one for the same skill without a name → the
+  dialog shows the "already exists" error; create a `notify` follower that starts from the older of
+  two versions → "Update available" shows at once, Apply moves it to the latest.
+- **Docs:** none beyond the CHANGELOG (**Changed**: the name field; **Fixed**: G1).
+- **Commit:** "GUI: optional server name, no policy for pinned servers, start version for notify followers".
+
+#### Stage 5: SDK, CLI docs and wrap-up
+
+- Regenerate the SDK (`make generate-sdk`). It rewrites every SDK file, because each embeds the API
+  version (the git hash); its post-processing also rewrites the SDK's `setup.py` and
+  `pyproject.toml` without their explanatory comments: restore those two files, keeping only the
+  version header change (as in §12.2 stage 8).
+- [docs/cli.md](cli.md): the vMCP and vNFS sections show create without `--name`, a `notify`
+  follower with `--start-uuid`, and the `sbs cli cache clear` note (G12). Check with a running store
+  that `sbs create-vmcp-server --help` lists `--start-uuid`.
+- README: the "Following a skill" section covers the three changes, and G11.
+- **Tests:** extend `tests/e2e/integration/test_vnfs_follow_integration.py` with one SDK-level test
+  that creates a vNFS through the generated client with only `skill_uuid_or_name` and
+  `update_policy="notify"`, `start_uuid=<v1>`, and checks the derived name, `served_uuid` and
+  `pending_uuid`. The existing SDK integration tests pass against the regenerated SDK.
+- Mark §13 implemented in the document's status list.
+- **Commit:** "Document the default server name and start_uuid; regenerate the SDK".
+
+### 13.8 Sequence and risks
+
+```text
+0 ── 1 ── 2 ── 3 ── 4 ── 5
+```
+
+- Stage 3 depends on stage 1 (the shared policy rule and `SkillBindingError`) and on stage 2 (the
+  default name with `start_uuid`). Stage 4 needs the API of stages 1–3; stage 5 regenerates the SDK
+  once, from the final API.
+- Each stage leaves the store working, with all tests passing.
+
+| Risk | Mitigation |
+|---|---|
+| A client that sends UUID + `notify` breaks | CHANGELOG **Breaking** entry; the 400 message says what to do; `auto` and omitted still work |
+| Normalizing stored records surprises an operator | A WARNING per record, naming the server; the record keeps serving the same version |
+| The derived-name 409 confuses a script that used to get a nameless server | The message says to pass `name`; nameless servers were reachable by UUID only, which no documented flow relied on |
+| `start_uuid` leaking into stored records or backups | Popped before `write_dict`; a unit test asserts the record never contains it |
+| The separate in-place-update PR lands in a different order | No dependency in either direction (§13.2); pinned servers are `auto` whether or not in-place edits still exist |
